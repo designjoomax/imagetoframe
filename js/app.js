@@ -2,11 +2,13 @@
   const { maxBytes: MAX } = window.JOOMAX_CONFIG;
   const $ = (s) => document.querySelector(s);
   const MAXZ = 4, MIN_ZOOM = 0.2, PREVIEW_W = 640, BLUR_DEFAULT = 20, BLUR_MAX = 100;
+  const MAX_CUSTOM = 24, MAX_FRAME_PX = 4096, MIN_FRAME_PX = 200, MAX_FRAME_BYTES = 20 * 1024 * 1024;
   const ZIP_NAME = "Frame Joomax by Fixs.Arts.zip";
   const HEIC_SRCS = ["js/vendor/heic2any.min.js", "https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"];
-  const state = { frames: [], current: 0, per: false, items: [], sel: null };
-  const frameIdx = (it) => (state.per ? it.frameIdx : state.current);
-  const frameOf = (it) => state.frames[frameIdx(it)].img;
+  // frame = { id, name, drawable, w, h, src, custom }.  drawable = <img> (bawaan) atau ImageBitmap (frame sendiri)
+  const state = { builtin: [], custom: [], frame: null, per: false, items: [], sel: null };
+  const allFrames = () => [...state.custom, ...state.builtin];
+  const frameOf = (it) => (state.per ? it.frame : state.frame);
   const pos = (it) => state.items.indexOf(it) + 1; // urutan foto = nama file hasil (1, 2, 3, ...)
 
   // ---------- Util ----------
@@ -23,55 +25,169 @@
   const fromZ = (z) => (z >= 0 ? Math.pow(MAXZ, z / 100) : Math.pow(MIN_ZOOM, -z / 100));
   const toZ = (f) => (f >= 1 ? (100 * Math.log(f)) / Math.log(MAXZ) : (-100 * Math.log(f)) / Math.log(MIN_ZOOM));
   const newCanvas = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
-
-  // ---------- Frame ----------
-  // Daftar frame dibuat otomatis dari assets/frame/ oleh update-frames.bat -> js/frames.js
-  // ("1 Frame Joomax.png" => urutan 1, nama "Frame Joomax"). Saat dibuka lewat file://, frame dibaca dari
-  // js/frames-data.js supaya download tidak diblokir browser.
+  const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+  const icon = (n) => { const s = document.createElementNS("http://www.w3.org/2000/svg", "svg"); s.setAttribute("class", "i"); s.setAttribute("aria-hidden", "true");
+    const u = document.createElementNS("http://www.w3.org/2000/svg", "use"); u.setAttribute("href", "#i-" + n); s.appendChild(u); return s; };
   const loadScript = (src) => new Promise((res, rej) => {
     const el = document.createElement("script"); el.src = src; el.onload = res; el.onerror = rej; document.head.appendChild(el);
   });
-  async function loadFrames() {
+
+  // ---------- Notifikasi & konfirmasi ----------
+  function toast(msg, type = "ok") {
+    const t = document.createElement("div"), s = document.createElement("span");
+    t.className = "toast" + (type === "err" ? " err" : ""); s.textContent = msg;
+    t.append(icon(type === "err" ? "alert" : "check"), s); $("#toasts").appendChild(t);
+    setTimeout(() => { t.classList.add("out"); setTimeout(() => t.remove(), 260); }, type === "err" ? 6000 : 3800);
+  }
+  function confirmBox(title, text, okLabel = "Hapus") {
+    const d = $("#dlg");
+    $("#dlgT").textContent = title; $("#dlgP").textContent = text; $("#dlgOk").textContent = okLabel;
+    if (!d.showModal) return Promise.resolve(window.confirm(title + "\n" + text));
+    return new Promise((res) => { d.returnValue = ""; d.addEventListener("close", () => res(d.returnValue === "ok"), { once: true }); d.showModal(); });
+  }
+
+  // ---------- Penyimpanan frame sendiri (IndexedDB, opsional) ----------
+  const idb = {
+    open() {
+      return (this.p ||= new Promise((res, rej) => {
+        const r = indexedDB.open("joomax-frame", 1);
+        r.onupgradeneeded = () => r.result.createObjectStore("frames", { keyPath: "id" });
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      }));
+    },
+    async tx(mode, fn) {
+      const db = await this.open();
+      return new Promise((res, rej) => {
+        const t = db.transaction("frames", mode), rq = fn(t.objectStore("frames"));
+        t.oncomplete = () => res(rq && rq.result); t.onerror = t.onabort = () => rej(t.error);
+      });
+    },
+    all() { return this.tx("readonly", (s) => s.getAll()); },
+    put(rec) { return this.tx("readwrite", (s) => s.put(rec)); },
+    del(id) { return this.tx("readwrite", (s) => s.delete(id)); },
+  };
+
+  // ---------- Frame ----------
+  // Frame bawaan: otomatis dari assets/frame/ lewat update-frames.bat -> js/frames.js
+  // ("1 Frame Joomax.png" => urutan 1, nama "Frame Joomax"). Saat dibuka lewat file://, frame dibaca dari
+  // js/frames-data.js supaya download tidak diblokir browser.
+  async function loadBuiltin() {
     if (location.protocol === "file:") { try { await loadScript("js/frames-data.js"); } catch { /* belum dibuat */ } }
     const data = window.JOOMAX_FRAME_DATA || {}, list = window.JOOMAX_FRAMES || [];
     const loaded = await Promise.all(list.map(async (f) => {
       const src = data[f.file] || "assets/frame/" + encodeURIComponent(f.file);
-      try { return { name: f.name, img: await loadImage(src), src }; }
+      try { const img = await loadImage(src); return { id: "b:" + f.file, name: displayFrameName(f.name, f.file), drawable: img, w: img.naturalWidth, h: img.naturalHeight, src }; }
       catch { console.warn("File frame tidak ditemukan:", f.file); return null; }
     }));
-    state.frames = loaded.filter(Boolean);
-    const box = $("#frames");
-    if (!state.frames.length) {
-      box.innerHTML = '<p class="muted">Belum ada frame. Taruh file .png di assets/frame/ lalu klik dua kali update-frames.bat.</p>';
-      return;
-    }
-    const bad = state.frames.some((f) => { try { const g = newCanvas(1, 1).getContext("2d"); g.drawImage(f.img, 0, 0, 1, 1); g.getImageData(0, 0, 1, 1); return false; } catch { return true; } });
+    state.builtin = loaded.filter(Boolean);
+    const bad = state.builtin.some((f) => { try { const g = newCanvas(1, 1).getContext("2d"); g.drawImage(f.drawable, 0, 0, 1, 1); g.getImageData(0, 0, 1, 1); return false; } catch { return true; } });
     if (bad) { const w = $("#warn"); w.hidden = false;
       w.textContent = "Download diblokir browser karena frame dibaca dari file lokal. Klik dua kali update-frames.bat (atau buka tools/embed-frames.html), atau jalankan lewat server / GitHub Pages."; }
-    state.frames.forEach((f, i) => {
-      const b = document.createElement("button"), im = new Image(), label = document.createElement("span");
-      const fmtName = displayFrameName(f.name, f.src || f.file);
-      b.type = "button"; b.className = "frame"; b.title = fmtName; b.setAttribute("aria-label", fmtName); b.setAttribute("role", "radio");
-      im.alt = ""; im.src = f.src; label.className = "frame-name"; label.textContent = fmtName;
-      b.appendChild(im); b.appendChild(label);
-      b.onclick = () => {
-        state.current = i;
-        if (state.per) { if (state.sel) { state.sel.frameIdx = i; refresh(state.sel); } }
-        else state.items.forEach((it) => { it.frameIdx = i; refresh(it); });
-        syncFrameList();
-      };
-      box.appendChild(b);
-    });
-    syncFrameList();
   }
-  function syncFrameList() {
-    const idx = state.per && state.sel ? state.sel.frameIdx : state.current;
-    document.querySelectorAll("#frames .frame").forEach((b, j) => b.setAttribute("aria-checked", j === idx));
+  async function loadCustom() {
+    try {
+      const rows = (await idb.all()).sort((a, b) => b.added - a.added);
+      for (const r of rows) { try { state.custom.push(await buildCustom(r.id, r.name, r.blob)); } catch { idb.del(r.id).catch(() => {}); } }
+    } catch { /* penyimpanan tidak tersedia (mode privat dsb.): frame sendiri hanya berlaku selama halaman terbuka */ }
+  }
+  async function buildCustom(id, name, blob) {
+    const bmp = await createImageBitmap(blob);
+    return { id, name, drawable: bmp, w: bmp.width, h: bmp.height, src: URL.createObjectURL(blob), custom: true };
   }
   function displayFrameName(name, fallback = "") {
     const raw = (name || fallback || "").replace(/\.[^/.]+$/, "").trim();
     const cleaned = raw.replace(/^\s*(\d+)\s*([\s._-]+)\s*/, "").trim();
     return cleaned || raw || "Frame";
+  }
+
+  // Validasi + normalisasi frame upload: harus PNG/WEBP yang punya area transparan, maksimal 4096 px
+  const FRAME_ERR = {
+    fmt: "bukan PNG/WEBP. Gunakan PNG transparan.",
+    big: "ukuran file terlalu besar (maks 20 MB).",
+    small: `terlalu kecil (minimal ${MIN_FRAME_PX}px).`,
+    opaque: "tidak punya area transparan, foto akan tertutup penuh. Export frame sebagai PNG transparan.",
+    read: "file tidak bisa dibaca.",
+  };
+  async function prepareFrame(file) {
+    const fail = (c) => Object.assign(new Error(c), { code: c });
+    if (!/^image\/(png|webp)$/i.test(file.type) && !/\.(png|webp)$/i.test(file.name)) throw fail("fmt");
+    if (file.size > MAX_FRAME_BYTES) throw fail("big");
+    let bmp; try { bmp = await createImageBitmap(file); } catch { throw fail("read"); }
+    if (Math.min(bmp.width, bmp.height) < MIN_FRAME_PX) { bmp.close && bmp.close(); throw fail("small"); }
+    const k = Math.min(1, MAX_FRAME_PX / Math.max(bmp.width, bmp.height)), w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
+    const c = newCanvas(w, h); c.getContext("2d").drawImage(bmp, 0, 0, w, h); bmp.close && bmp.close();
+    const s = Math.min(1, 256 / Math.max(w, h)), sc = newCanvas(Math.max(1, Math.round(w * s)), Math.max(1, Math.round(h * s))), sg = sc.getContext("2d");
+    sg.drawImage(c, 0, 0, sc.width, sc.height);
+    const d = sg.getImageData(0, 0, sc.width, sc.height).data; let clear = 0;
+    for (let i = 3; i < d.length; i += 4) if (d[i] < 200) clear++;
+    if (clear / (d.length / 4) < 0.002) throw fail("opaque");
+    return toBlob(c, "image/png");
+  }
+  async function addCustomFrames(files) {
+    const list = [...files]; if (!list.length) return;
+    let last = null, ok = 0;
+    for (const f of list) {
+      const name = f.name.replace(/\.[^.]+$/, "").trim() || "Frame saya";
+      if (state.custom.length >= MAX_CUSTOM) { toast(`Maksimal ${MAX_CUSTOM} frame sendiri. Hapus beberapa dulu.`, "err"); break; }
+      try {
+        const blob = await prepareFrame(f), id = "c:" + uid(), fr = await buildCustom(id, name, blob);
+        state.custom.unshift(fr); last = fr; ok++;
+        idb.put({ id, name, blob, added: Date.now() }).catch(() => { /* tidak tersimpan permanen */ });
+      } catch (err) { toast(`"${f.name}" ${FRAME_ERR[err.code] || FRAME_ERR.read}`, "err"); }
+    }
+    if (!ok) return;
+    renderFrames(); setFrame(last);
+    toast(ok === 1 ? `Frame "${last.name}" ditambahkan dan dipakai.` : `${ok} frame ditambahkan.`);
+    const el = document.querySelector(`.frame[data-id="${CSS.escape(last.id)}"]`); if (el) el.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  async function removeCustom(fr) {
+    if (!(await confirmBox("Hapus frame ini?", `"${fr.name}" akan dihapus dari daftar frame saya.`))) return;
+    const fallback = state.builtin[0] || state.custom.find((x) => x !== fr) || null;
+    state.custom = state.custom.filter((x) => x !== fr);
+    if (state.frame === fr) state.frame = fallback;
+    state.items.forEach((it) => { if (it.frame === fr) { it.frame = state.frame; refresh(it); } });
+    if (state.sel && state.per) syncFrameList();
+    idb.del(fr.id).catch(() => {}); setTimeout(() => URL.revokeObjectURL(fr.src), 1000);
+    renderFrames(); state.items.forEach(refresh); toast("Frame dihapus.");
+  }
+  function setFrame(f) {
+    state.frame = f;
+    if (state.per) { if (state.sel) { state.sel.frame = f; refresh(state.sel); } }
+    else state.items.forEach((it) => { it.frame = f; refresh(it); });
+    syncFrameList();
+  }
+  function frameButton(f) {
+    const wrap = document.createElement("div"), b = document.createElement("button"), th = document.createElement("span"), im = new Image(), label = document.createElement("span");
+    wrap.className = "frame-wrap";
+    b.type = "button"; b.className = "frame"; b.dataset.id = f.id; b.title = f.name; b.setAttribute("aria-label", f.name); b.setAttribute("role", "radio");
+    th.className = "thumb"; im.alt = ""; im.src = f.src; im.loading = "lazy"; label.className = "frame-name"; label.textContent = f.name;
+    th.appendChild(im); b.append(th, label); b.onclick = () => setFrame(f); wrap.appendChild(b);
+    if (f.custom) {
+      const chip = document.createElement("span"), x = document.createElement("button");
+      chip.className = "chip"; chip.textContent = "Milikku"; th.appendChild(chip);
+      x.type = "button"; x.className = "frame-x"; x.title = "Hapus frame"; x.setAttribute("aria-label", "Hapus frame " + f.name);
+      x.appendChild(icon("x")); x.onclick = () => removeCustom(f); wrap.appendChild(x);
+    }
+    return wrap;
+  }
+  function renderFrames() {
+    const mine = $("#framesMine"), box = $("#frames");
+    mine.querySelectorAll(".frame-wrap").forEach((n) => n.remove()); box.innerHTML = "";
+    state.custom.forEach((f) => mine.appendChild(frameButton(f)));
+    $("#mineHint").hidden = state.custom.length > 0 ? true : false;
+    if (!state.builtin.length) box.innerHTML = '<p class="muted">Belum ada frame bawaan. Taruh file .png di assets/frame/ lalu klik dua kali update-frames.bat.</p>';
+    state.builtin.forEach((f) => box.appendChild(frameButton(f)));
+    $("#frameCount").textContent = allFrames().length + " frame";
+    syncFrameList();
+  }
+  function syncFrameList() {
+    const cur = state.per && state.sel ? state.sel.frame : state.frame;
+    document.querySelectorAll(".frame").forEach((b) => b.setAttribute("aria-checked", !!cur && b.dataset.id === cur.id));
+  }
+  async function loadFrames() {
+    await Promise.all([loadBuiltin(), loadCustom()]);
+    state.frame = state.builtin[0] || state.custom[0] || null;
+    renderFrames();
   }
 
   // ---------- Blur ----------
@@ -127,7 +243,7 @@
     return c;
   }
   function fit(it) {
-    const f = frameOf(it), W = f.naturalWidth, H = f.naturalHeight, { ew, eh, s0 } = geom(it, W, H);
+    const f = frameOf(it), W = f.w, H = f.h, { ew, eh, s0 } = geom(it, W, H);
     it.zoom = clamp(it.zoom, MIN_ZOOM, MAXZ);
     const mx = Math.abs(ew * s0 * it.zoom - W) / 2 / W, my = Math.abs(eh * s0 * it.zoom - H) / 2 / H;
     it.ox = clamp(it.ox, -mx, mx); it.oy = clamp(it.oy, -my, my);
@@ -136,9 +252,9 @@
   function draw(g, it, frame, W, H, cache) {
     const s = geom(it, W, H).s0 * it.zoom;
     g.fillStyle = "#fff"; g.fillRect(0, 0, W, H);
-    if (it.blur) g.drawImage(blurLayer(it, W, H, it.radius * W / frame.naturalWidth, cache), 0, 0);
+    if (it.blur) g.drawImage(blurLayer(it, W, H, it.radius * W / frame.w, cache), 0, 0);
     drawPhoto(g, it, W / 2 + it.ox * W, H / 2 + it.oy * H, s);
-    g.drawImage(frame, 0, 0, W, H);
+    g.drawImage(frame.drawable, 0, 0, W, H);
   }
 
   // ---------- Export ----------
@@ -176,7 +292,7 @@
     setMeta(it, "Memproses...");
     try {
       await new Promise((r) => setTimeout(r, 20));
-      const f = frameOf(it), c = newCanvas(f.naturalWidth, f.naturalHeight);
+      const f = frameOf(it), c = newCanvas(f.w, f.h);
       draw(c.getContext("2d"), it, f, c.width, c.height, false);
       const out = await exportUnder(c);
       if (v === it.v) setMeta(it, `${fmt(out.blob.size)} · ${out.ext.toUpperCase()}${out.compressed ? " (dikompres)" : ""}`);
@@ -184,7 +300,7 @@
     } catch (err) {
       console.error(err);
       if (v === it.v) setMeta(it, err && err.name === "SecurityError"
-        ? "Diblokir browser: frame dibaca dari file lokal. Jalankan update-frames.bat."
+        ? "Diblokir browser: frame dibaca dari file lokal. Jalankan lewat server / GitHub Pages."
         : "Gagal memproses, coba lagi");
       throw err;
     }
@@ -261,7 +377,7 @@
     $("#flipH").setAttribute("aria-pressed", !!it.fx); $("#flipV").setAttribute("aria-pressed", !!it.fy);
   }
   function paint(it) { // gambar ulang tile + kanvas editor (tanpa menjadwalkan export)
-    const f = frameOf(it), W = PREVIEW_W, H = Math.round(W * f.naturalHeight / f.naturalWidth);
+    const f = frameOf(it), W = PREVIEW_W, H = Math.round(W * f.h / f.w);
     const targets = [it.canvas]; if (state.sel === it) targets.push($("#edCanvas"));
     for (const cv of targets) {
       if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
@@ -298,12 +414,13 @@
   }
   function toggleUI() {
     const n = state.items.length, grid = $("#grid");
-    $("#drop").hidden = n > 0; grid.hidden = n === 0; grid.dataset.n = n > 1 ? "many" : "one";
+    $("#drop").hidden = n > 0; $("#gallery").hidden = n === 0; grid.dataset.n = n > 1 ? "many" : "one";
+    $("#photoCount").textContent = n;
     $("#dlZip").disabled = $("#dlEach").disabled = n === 0;
   }
   // Susun ulang tile sesuai urutan array + perbarui nomor (nomor = nama file hasil)
   function renumber() {
-    state.items.forEach((x, i) => { x.tile.querySelector(".badge").textContent = i + 1; $("#grid").insertBefore(x.tile, $("#addTile")); });
+    state.items.forEach((x, i) => { x.tile.querySelector(".badge").textContent = i + 1; $("#grid").appendChild(x.tile); });
     syncOrder();
   }
   function moveItem(it, to) {
@@ -317,14 +434,16 @@
     if (state.sel === it) select(state.items[i] || state.items[i - 1] || null);
     renumber(); toggleUI();
   }
+  const isNarrow = () => matchMedia("(max-width:1040px)").matches;
   let dragging = null;
   function createTile(it) {
     const t = document.createElement("div");
     t.className = "tile"; t.draggable = true; t.tabIndex = 0; t.setAttribute("role", "button");
-    t.innerHTML = '<canvas></canvas><span class="badge"></span><button type="button" class="x" aria-label="Hapus foto" title="Hapus">×</button>';
+    t.innerHTML = '<canvas></canvas><span class="badge"></span><button type="button" class="x" aria-label="Hapus foto" title="Hapus"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>';
     it.tile = t; it.canvas = t.querySelector("canvas"); it.canvas.setAttribute("aria-label", it.name);
-    t.onclick = (e) => { if (!e.target.closest(".x")) select(it); };
-    t.onkeydown = (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === t) { e.preventDefault(); select(it); } };
+    const pick = () => { select(it); if (isNarrow()) $("#editor").scrollIntoView({ behavior: "smooth", block: "start" }); };
+    t.onclick = (e) => { if (!e.target.closest(".x")) pick(); };
+    t.onkeydown = (e) => { if ((e.key === "Enter" || e.key === " ") && e.target === t) { e.preventDefault(); pick(); } };
     t.querySelector(".x").onclick = (e) => { e.stopPropagation(); removeItem(it); };
     // geser tile untuk mengubah urutan
     t.ondragstart = (e) => { dragging = it; e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", "tile"); t.classList.add("dragging"); };
@@ -332,23 +451,24 @@
     t.ondragover = (e) => { if (dragging && dragging !== it) { e.preventDefault(); t.classList.add("over"); } };
     t.ondragleave = () => t.classList.remove("over");
     t.ondrop = (e) => { if (!dragging) return; e.preventDefault(); e.stopPropagation(); t.classList.remove("over"); moveItem(dragging, state.items.indexOf(it)); };
-    $("#grid").insertBefore(t, $("#addTile"));
+    $("#grid").appendChild(t);
   }
 
   async function addFiles(files) {
     await ready;
     const list = [...files].filter(isImage), status = $("#status");
-    if (!state.frames.length) { status.textContent = "Belum ada frame di assets/frame/. Tambahkan frame lalu klik update-frames.bat."; return; }
-    let first = true;
+    if (!list.length) { if (files.length) toast("File yang dipilih bukan gambar.", "err"); return; }
+    if (!state.frame) { toast("Belum ada frame. Upload frame sendiri atau tambahkan frame bawaan.", "err"); return; }
+    let first = true, fail = 0;
     for (const [n, f] of list.entries()) {
       try {
         if (isHeic(f)) status.textContent = `Mengonversi HEIC (${n + 1}/${list.length})...`;
         const bitmap = await decode(f);
-        const it = { name: f.name.replace(/\.[^.]+$/, ""), bitmap, zoom: 1, ox: 0, oy: 0, rot: 0, fx: false, fy: false, v: 0,
-          blur: false, radius: BLUR_DEFAULT, frameIdx: state.current };
+        const it = { name: f.name.replace(/\.[^.]+$/, "") || "foto", bitmap, zoom: 1, ox: 0, oy: 0, rot: 0, fx: false, fy: false, v: 0,
+          blur: false, radius: BLUR_DEFAULT, frame: state.frame };
         state.items.push(it); createTile(it); renumber(); toggleUI(); refresh(it);
         if (first) { select(it); first = false; }
-      } catch (err) { console.error(err); alert("Tidak bisa membaca file: " + f.name); }
+      } catch (err) { console.error(err); fail++; toast("Tidak bisa membaca file: " + f.name, "err"); }
     }
     status.textContent = "";
   }
@@ -408,26 +528,42 @@
   on("#ordNext", "onclick", (it) => moveItem(it, state.items.indexOf(it) + 1));
   on("#edDl", "onclick", (it, e) => safeDownload(it, e.currentTarget));
   on("#edRm", "onclick", (it) => removeItem(it));
+  $("#clearAll").onclick = async () => {
+    if (!(await confirmBox("Hapus semua foto?", `${state.items.length} foto akan dihapus dari daftar (file aslimu aman).`, "Hapus semua"))) return;
+    [...state.items].forEach(removeItem);
+  };
   $("#perFrame").onchange = (e) => {
     state.per = e.target.checked; $("#perHint").hidden = !state.per;
-    if (state.per) state.items.forEach((it) => (it.frameIdx = state.current)); // mulai dari frame yang sedang tampil
+    if (state.per) state.items.forEach((it) => (it.frame = state.frame)); // mulai dari frame yang sedang tampil
     syncFrameList(); state.items.forEach(refresh);
   };
 
-  // ---------- Upload & download semua ----------
-  const input = $("#file"), stage = $("#stage");
+  // ---------- Upload foto, upload frame & download semua ----------
+  const input = $("#file"), stage = $("#stage"), panel = $("#framePanel");
   input.onchange = () => { const picked = [...input.files]; input.value = ""; addFiles(picked); };
+  $("#frameFile").onchange = (e) => { const picked = [...e.target.files]; e.target.value = ""; ready.then(() => addCustomFrames(picked)); };
   const hasFiles = (e) => [...((e.dataTransfer && e.dataTransfer.types) || [])].includes("Files");
-  ["dragenter", "dragover"].forEach((t) => stage.addEventListener(t, (e) => { if (hasFiles(e)) { e.preventDefault(); stage.classList.add("over"); } }));
-  ["dragleave", "drop"].forEach((t) => stage.addEventListener(t, (e) => { if (t === "dragleave" && stage.contains(e.relatedTarget)) return; stage.classList.remove("over"); }));
-  stage.addEventListener("drop", (e) => { if (hasFiles(e)) { e.preventDefault(); addFiles([...e.dataTransfer.files]); } });
+  function dropZone(el, cls, handler) {
+    ["dragenter", "dragover"].forEach((t) => el.addEventListener(t, (e) => { if (hasFiles(e)) { e.preventDefault(); el.classList.add(cls); } }));
+    ["dragleave", "drop"].forEach((t) => el.addEventListener(t, (e) => { if (t === "dragleave" && el.contains(e.relatedTarget)) return; el.classList.remove(cls); }));
+    el.addEventListener("drop", (e) => { if (hasFiles(e)) { e.preventDefault(); handler([...e.dataTransfer.files]); } });
+  }
+  dropZone(stage, "over", addFiles);
+  dropZone(panel, "over", (f) => ready.then(() => addCustomFrames(f)));
+  // tempel gambar dari clipboard (Ctrl+V)
+  document.addEventListener("paste", (e) => {
+    if (/^(input|textarea)$/i.test((e.target && e.target.tagName) || "")) return;
+    const files = [...((e.clipboardData && e.clipboardData.files) || [])].filter(isImage);
+    if (files.length) { e.preventDefault(); addFiles(files); }
+  });
 
   async function bulk(btn, work) {
     const label = btn.textContent, btns = document.querySelectorAll("#bulk button");
     btns.forEach((b) => (b.disabled = true));
     try { await work((t) => (btn.textContent = t)); }
-    catch (err) { console.error(err); alert("Gagal menyiapkan file. Coba lagi atau download satuan."); }
+    catch (err) { console.error(err); toast("Gagal menyiapkan file. Coba lagi atau download satuan.", "err"); }
     btn.textContent = label; btns.forEach((b) => (b.disabled = state.items.length === 0));
+    if (btn.id === "dlZip") btn.prepend(icon("download"));
   }
   $("#dlEach").onclick = (e) => bulk(e.currentTarget, async (say) => {
     for (const [i, it] of state.items.entries()) { say(`Menyiapkan ${i + 1}/${state.items.length}...`); await download(it); await new Promise((r) => setTimeout(r, 300)); }

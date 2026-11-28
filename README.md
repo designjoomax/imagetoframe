@@ -30,8 +30,14 @@ assets/              <- favicon.png, frame/
 Urutan & nama lewat nama file: `1 Frame Joomax.png` -> "Frame Joomax" di urutan 1. Tanpa angka = setelah yang bernomor.
 Setiap kali menambah, menghapus, atau mengganti nama frame, jalankan lagi langkah 2.
 
+## Upload frame sendiri (fitur baru)
+Pengunjung bisa upload frame sendiri lewat tombol **Upload frame** di panel kiri (atau tarik file ke panel itu).
+- Format PNG / WEBP **transparan** (frame tanpa area transparan ditolak karena akan menutup foto), minimal 200 px, maksimal 20 MB. Lebih dari 4096 px otomatis dikecilkan.
+- Maksimal 24 frame sendiri. Tersimpan di browser pengunjung (IndexedDB), tidak diunggah ke server, dan bisa dihapus lewat tombol x di thumbnail.
+- Frame sendiri tampil di bagian **Frame saya**, frame bawaan di bagian **Bawaan**.
+
 ## Fitur
-Upload banyak foto (JPG/PNG/WEBP/HEIC), geser & zoom, rotasi 90°, flip, Gaussian blur background (default 20 px), urutan drag, frame sama atau beda tiap foto, hasil otomatis di bawah 2 MB (`js/config.js`), ZIP bernama `Frame Joomax by Fixs.Arts.zip`.
+Upload banyak foto (JPG/PNG/WEBP/HEIC), geser & zoom, rotasi 90°, flip, Gaussian blur background (default 20 px), urutan drag, frame sama atau beda tiap foto, hasil otomatis di bawah 2 MB (`js/config.js`), tempel foto dengan Ctrl+V, ZIP bernama `Frame Joomax by Fixs.Arts.zip`.
 
 ## Deploy (GitHub Pages)
 Upload isi folder ini ke root repo `frame`, lalu Settings > Pages > Deploy from branch > `main` / `(root)`.
